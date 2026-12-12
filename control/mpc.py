@@ -5,10 +5,6 @@ from config import MPCConfig, VehicleConfig
 from models.vehicle import KinematicBicycle
 
 
-def _angle_error(a: float, b: float) -> float:
-    return float(np.arctan2(np.sin(a - b), np.cos(a - b)))
-
-
 class NonlinearMPC:
     """Direct-shooting NMPC solved by SLSQP; inputs are acceleration and steering."""
 
@@ -26,6 +22,11 @@ class NonlinearMPC:
         self.last_success = True
         self.last_fallback_used = False
         self.max_steer_rate = max_steer_rate
+        # For this kinematic model only, speed is affine in bounded acceleration.
+        h = config.horizon
+        jac = np.zeros((h, 2 * h))
+        jac[:, ::2] = model.dt * np.tril(np.ones((h, h)))
+        self._speed_jac = np.vstack((jac, -jac))
 
     def _rollout(self, state: np.ndarray, controls: np.ndarray) -> np.ndarray:
         predicted = []
@@ -35,36 +36,56 @@ class NonlinearMPC:
             predicted.append(current)
         return np.asarray(predicted)
 
-    def _objective(
+    def _cost_and_gradient(
         self, flat_controls: np.ndarray, state: np.ndarray, references: np.ndarray
-    ) -> float:
-        controls = flat_controls.reshape(self.config.horizon, 2)
+    ) -> tuple[float, np.ndarray]:
+        """Differentiate the bounded kinematic rollout with one reverse sweep.
+
+        SLSQP supplies controls inside the box. The wrapped heading error has
+        unit derivative away from the discontinuity at an odd multiple of pi.
+        """
+        cfg = self.config
+        controls = flat_controls.reshape(cfg.horizon, 2)
         predicted = self._rollout(state, controls)
-        position_error = predicted[:, :2] - references[:, :2]
-        yaw_error = np.array(
-            [_angle_error(a, b) for a, b in zip(predicted[:, 2], references[:, 2])]
-        )
-        speed_error = predicted[:, 3] - references[:, 3]
-        cost = (
-            self.config.q_x * np.sum(position_error[:, 0] ** 2)
-            + self.config.q_y * np.sum(position_error[:, 1] ** 2)
-            + self.config.q_yaw * np.sum(yaw_error**2)
-            + self.config.q_v * np.sum(speed_error**2)
-            + self.config.r_accel * np.sum(controls[:, 0] ** 2)
-            + self.config.r_steer * np.sum(controls[:, 1] ** 2)
-        )
+        errors = predicted - references
+        errors[:, 2] = np.arctan2(np.sin(errors[:, 2]), np.cos(errors[:, 2]))
         delta = np.diff(np.vstack((self.previous_solution[0], controls)), axis=0)
-        cost += self.config.rd_accel * np.sum(delta[:, 0] ** 2)
-        cost += self.config.rd_steer * np.sum(delta[:, 1] ** 2)
-        return float(cost)
+        state_terms = errors * [cfg.q_x, cfg.q_y, cfg.q_yaw, cfg.q_v]
+        input_terms = controls * [cfg.r_accel, cfg.r_steer]
+        rate_terms = delta * [cfg.rd_accel, cfg.rd_steer]
+        cost = (
+            np.sum(errors * state_terms)
+            + np.sum(controls * input_terms)
+            + np.sum(delta * rate_terms)
+        )
+        gradient = 2.0 * (input_terms + rate_terms)
+        gradient[:-1] -= 2.0 * rate_terms[1:]
+
+        dt = self.model.dt
+        turn = dt / self.model.config.wheelbase
+        tangent = np.tan(controls[:, 1])
+        adjoint = np.zeros(4)
+        for k in reversed(range(cfg.horizon)):
+            # Apply the transposed input and state Jacobians at x[k], u[k].
+            _, _, yaw, speed = state if k == 0 else predicted[k - 1]
+            adjoint += 2.0 * state_terms[k]
+            px, py, heading, velocity = adjoint
+            gradient[k, 0] += dt * velocity
+            gradient[k, 1] += turn * speed * (1 + tangent[k] ** 2) * heading
+            sin_yaw, cos_yaw = np.sin(yaw), np.cos(yaw)
+            adjoint[2] += dt * speed * (-sin_yaw * px + cos_yaw * py)
+            adjoint[3] += (
+                dt * (cos_yaw * px + sin_yaw * py) + turn * tangent[k] * heading
+            )
+        return float(cost), gradient.ravel()
 
     def _speed_constraints(
         self, flat_controls: np.ndarray, state: np.ndarray
     ) -> np.ndarray:
-        predicted_speed = self._rollout(
-            state,
-            flat_controls.reshape(self.config.horizon, 2),
-        )[:, 3]
+        accel = np.clip(
+            flat_controls[::2], self.vehicle.min_accel, self.vehicle.max_accel
+        )
+        predicted_speed = np.cumsum(np.r_[state[3], self.model.dt * accel])[1:]
         return np.r_[
             predicted_speed - self.vehicle.min_speed,
             self.vehicle.max_speed - predicted_speed,
@@ -101,6 +122,7 @@ class NonlinearMPC:
             {
                 "type": "ineq",
                 "fun": lambda flat: self._speed_constraints(flat, state),
+                "jac": lambda flat: self._speed_jac,
             }
         ]
         if self.max_steer_rate is not None:
@@ -115,21 +137,18 @@ class NonlinearMPC:
                     guess[index, 1], previous - steer_step, previous + steer_step
                 )
                 previous = guess[index, 1]
+
+            # Two smooth affine inequalities per sample avoid abs at zero.
+            def rate_slack(flat):
+                changes = np.diff(np.r_[float(actual_steer), flat[1::2]])
+                return np.r_[steer_step - changes, steer_step + changes]
+
+            rate_jac = np.zeros_like(self._speed_jac[: self.config.horizon])
+            h = self.config.horizon
+            rate_jac[:, 1::2] = np.eye(h) - np.eye(h, k=-1)
+            rate_jac = np.vstack((-rate_jac, rate_jac))
             constraints.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda flat: (
-                        steer_step
-                        - np.abs(
-                            np.diff(
-                                np.r_[
-                                    float(actual_steer),
-                                    flat.reshape(self.config.horizon, 2)[:, 1],
-                                ]
-                            )
-                        )
-                    ),
-                }
+                {"type": "ineq", "fun": rate_slack, "jac": lambda flat: rate_jac}
             )
         bounds = []
         for _ in range(self.config.horizon):
@@ -140,8 +159,9 @@ class NonlinearMPC:
                 ]
             )
         result = minimize(
-            self._objective,
+            self._cost_and_gradient,
             guess.ravel(),
+            jac=True,
             args=(state, references),
             method="SLSQP",
             bounds=bounds,

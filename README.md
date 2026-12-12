@@ -3,7 +3,7 @@
 [![Version](https://img.shields.io/badge/version-v1.1.1-blueviolet)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](#quick-start)
 [![CI](https://github.com/Jerry-124/frenet-mpc-motion-planning/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerry-124/frenet-mpc-motion-planning/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-32-brightgreen)](#verification)
+[![Tests](https://img.shields.io/badge/tests-36-brightgreen)](#verification)
 
 A reproducible autonomous-driving software project for Frenet-frame local planning and constrained trajectory tracking with nonlinear model predictive control (NMPC). The repository combines planning, control, robustness evaluation, dynamic-plant model mismatch, actuator constraints, friction-aware adaptation, and emergency fallback in one deterministic benchmark suite.
 
@@ -72,11 +72,37 @@ All experiment inputs are stored under `configs/` with `schema_version: 1`. `def
 
 ## Verification
 
-The current suite contains **32 pytest tests**. GitHub Actions validates Python 3.10 and 3.12 and runs dependency checks, source compilation, pytest, Ruff linting, and Ruff formatting checks.
+The current suite contains **36 pytest tests**. GitHub Actions validates Python 3.10 and 3.12 and runs dependency checks, source compilation, pytest, Ruff linting, and Ruff formatting checks.
 
 Regression coverage includes controller constraints, solver-failure fallback, configuration validation, friction-circle enforcement, steering-rate handling, corrected body-frame dynamic-bicycle equations, force projection, left/right steering symmetry, and pure longitudinal acceleration.
 
-## Key Results
+## Analytic NMPC derivatives
+
+The solver now computes the tracking and control gradient in one reverse sweep
+of the kinematic rollout. Speed constraints use cumulative acceleration and a
+constant Jacobian. Steering slew limits use paired linear inequalities anchored
+to the measured steering angle. The gradient assumes bounded inputs, the
+current kinematic equations, and wrapped angular errors away from ±π.
+The gradient tests check four horizons against centered finite differences.
+
+Run `python profile_nmpc.py --repeats 4` from the repository root to measure
+wall time inside `control()`, including solver setup and fallback. The output
+reports percentiles in milliseconds, calls longer than the simulation period,
+tracking error and failures. Reuse the same script and dependencies on the
+parent revision for a comparison. Scheduling and machine load affect timings.
+
+In a local alternating comparison with Python 3.12, SciPy 1.17.0, single-thread
+OpenBLAS and 400 default control steps per implementation, median latency fell
+from 10.07 to 1.79 ms and P95 from 58.67 to 5.42 ms. Lateral RMSE changed from
+0.05639 to 0.05643 m. Both runs had zero solver failures and constraint
+violations. These measurements do not establish hard real-time performance.
+All seven robustness groups and thirteen dynamic cases retained their original
+pass/fail classifications, including the deliberately difficult cases.
+
+## Key Results (published v1.1.1 baseline)
+
+The following tables and bundled artifacts record the finite-difference release.
+Analytic derivatives can change individual solver iterates and trajectories.
 
 ### Matched-Model Baseline
 
@@ -154,7 +180,7 @@ frenet-mpc-motion-planning/
 |-- models/                     # Kinematic and dynamic vehicle models
 |-- planning/                   # Frenet planning and fallback logic
 |-- evaluation/                 # Metrics and regression helpers
-|-- tests/                      # 32 automated tests
+|-- tests/                      # 36 automated tests
 |-- results/
 |   |-- metrics/                # Reproducible numerical outputs
 |   `-- figures/                # Reproducible plots
