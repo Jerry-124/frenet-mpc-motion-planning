@@ -2,6 +2,14 @@
 
 Notable stable releases are documented below. Historical results are preserved as they were reported for each release; later corrections are not retroactively substituted into earlier entries.
 
+## [1.1.2] - 2026-12-12
+
+- Added analytic NMPC derivatives and the latency profiler from the optimization branch.
+- Introduced optional friction limits, discrete lead and lane barriers, bounded error margins and analytic constraint Jacobians.
+- Added a cooperative deadline, first-step feasibility checks, full-horizon solution validation and bounded recovery. A shifted plan requires fresh validation after a solver failure.
+- Added 16 tests and a [four-mode benchmark](docs/safety_benchmark.md) covering 40 runs, including the infeasible late-detection case and a low-friction solver failure.
+- Replayed all seven robustness groups and thirteen dynamic cases with the optional constraints disabled. All acceptance classifications matched the previous baseline.
+
 ## [1.1.1] - 2026-09-08
 
 ### Summary

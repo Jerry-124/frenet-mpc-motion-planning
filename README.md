@@ -1,11 +1,25 @@
 # Frenet-Frame Motion Planning and Nonlinear MPC
 
-[![Version](https://img.shields.io/badge/version-v1.1.1-blueviolet)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.1.2-blueviolet)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](#quick-start)
 [![CI](https://github.com/Jerry-124/frenet-mpc-motion-planning/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerry-124/frenet-mpc-motion-planning/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-36-brightgreen)](#verification)
+[![Tests](https://img.shields.io/badge/tests-52-brightgreen)](#verification)
 
 A reproducible autonomous-driving software project for Frenet-frame local planning and constrained trajectory tracking with nonlinear model predictive control (NMPC). The repository combines planning, control, robustness evaluation, dynamic-plant model mismatch, actuator constraints, friction-aware adaptation, and emergency fallback in one deterministic benchmark suite.
+
+## New in v1.1.2
+
+The [straight-road experiment](docs/safety_benchmark.md) adds optional friction
+constraints, discrete control barrier functions (CBFs), bounded uncertainty
+and a deadline for accepting an NMPC solution. Existing simulations retain
+the original tracking interface.
+
+Across ten synthetic cases, 4/10 with nominal CBFs and 9/10 with tightened
+constraints stayed within the measured gap, lane and friction limits at every
+sample. Late detection remained infeasible. At 14 m/s on low friction,
+tightening reduced peak demand from 1.267 to 0.933 of the true friction limit
+while increasing lateral RMSE from 0.038 to 0.286 m. See the
+[full ablation](results/metrics/safety_benchmark.csv) for all failures and timings.
 
 ## Highlights
 
@@ -42,6 +56,7 @@ python robustness_benchmark.py
 python dynamic_model_benchmark.py
 python fallback_demo.py
 python sensitivity_benchmark.py
+python safety_benchmark.py --output reproduction.csv
 ```
 
 Run verification:
@@ -69,10 +84,11 @@ All experiment inputs are stored under `configs/` with `schema_version: 1`. `def
 | `dynamic_model_benchmark.json` | Dynamic bicycle and friction-envelope stress cases |
 | `fallback_demo.json` | Fully blocked-road emergency stopping case |
 | `sensitivity_benchmark.json` | NMPC horizon and weight sweeps |
+| `safety_benchmark.json` | Friction, lead and lane barriers, uncertainty and timing |
 
 ## Verification
 
-The current suite contains **36 pytest tests**. GitHub Actions validates Python 3.10 and 3.12 and runs dependency checks, source compilation, pytest, Ruff linting, and Ruff formatting checks.
+The current suite contains **52 pytest tests**. GitHub Actions validates Python 3.10 and 3.12 and runs dependency checks, source compilation, pytest, Ruff linting, and Ruff formatting checks.
 
 Regression coverage includes controller constraints, solver-failure fallback, configuration validation, friction-circle enforcement, steering-rate handling, corrected body-frame dynamic-bicycle equations, force projection, left/right steering symmetry, and pure longitudinal acceleration.
 
@@ -180,7 +196,7 @@ frenet-mpc-motion-planning/
 |-- models/                     # Kinematic and dynamic vehicle models
 |-- planning/                   # Frenet planning and fallback logic
 |-- evaluation/                 # Metrics and regression helpers
-|-- tests/                      # 36 automated tests
+|-- tests/                      # 52 automated tests
 |-- results/
 |   |-- metrics/                # Reproducible numerical outputs
 |   `-- figures/                # Reproducible plots
@@ -188,6 +204,7 @@ frenet-mpc-motion-planning/
 |-- benchmark.py
 |-- planner_demo.py
 |-- replanning_demo.py
+|-- safety_benchmark.py
 |-- robustness_benchmark.py
 |-- dynamic_model_benchmark.py
 |-- fallback_demo.py
@@ -200,7 +217,7 @@ This repository is a reproducible research and algorithm-development project. It
 
 The current scope covers software-model planning and control, robustness evaluation, physical-model mismatch, actuator and friction constraints, and deterministic fallback behavior. Hardware-in-the-loop testing, perception uncertainty, real-vehicle integration, and formal safety certification remain outside the current baseline.
 
-Research extensions are kept separate from the stable `v1.1.1` baseline on `research/robust-cbf-nmpc-v2`.
+The longer-term roadmap is on `research/robust-cbf-nmpc-v2`. The optional v1.1.2 experiment implements a straight-road subset and preserves the published v1.1.1 artifacts.
 
 ## License
 

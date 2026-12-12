@@ -1,8 +1,20 @@
+from time import perf_counter
+
 import numpy as np
 from scipy.optimize import minimize
 
 from config import MPCConfig, VehicleConfig
 from models.vehicle import KinematicBicycle
+
+from .safety import SafetyConstraints, SafetyEnvelope
+
+
+class _InfeasibleFirstStep(Exception):
+    """A necessary one-step condition already fails."""
+
+
+class _DeadlineExpired(Exception):
+    """Internal cooperative stop, caught only at the solve boundary."""
 
 
 class NonlinearMPC:
@@ -14,7 +26,21 @@ class NonlinearMPC:
         vehicle: VehicleConfig,
         config: MPCConfig,
         max_steer_rate: float | None = None,
+        *,
+        deadline_s: float | None = None,
     ):
+        if deadline_s is not None and (not np.isfinite(deadline_s) or deadline_s <= 0):
+            raise ValueError("deadline_s must be finite and positive")
+        if max_steer_rate is not None and (
+            not np.isfinite(max_steer_rate) or max_steer_rate < 0
+        ):
+            raise ValueError("max_steer_rate must be finite and nonnegative")
+        self.deadline_s = deadline_s
+        self.last_deadline_missed = False
+        self.last_elapsed_s = 0.0
+        self.last_status = "idle"
+        self.last_reused_plan = False
+        self.last_min_slack = None
         self.model = model
         self.vehicle = vehicle
         self.config = config
@@ -98,25 +124,23 @@ class NonlinearMPC:
         steer = float(np.clip(steer, -self.vehicle.max_steer, self.vehicle.max_steer))
         return np.array([accel, steer], dtype=float)
 
-    def control(
-        self,
-        state: np.ndarray,
-        references: np.ndarray,
-        actual_steer: float | None = None,
-    ) -> np.ndarray:
-        if len(references) < self.config.horizon:
-            references = np.vstack(
-                (
-                    references,
-                    np.repeat(
-                        references[-1][None, :],
-                        self.config.horizon - len(references),
-                        axis=0,
-                    ),
-                )
-            )
-        else:
-            references = references[: self.config.horizon]
+    def _recovery_control(self, state, actual_steer, safety):
+        """Best-effort bounded braking. Cannot recover every infeasible state."""
+        dt = self.model.dt
+        steer = 0.0
+        if self.max_steer_rate is not None:
+            step = self.max_steer_rate * dt
+            steer = float(np.clip(0.0, actual_steer - step, actual_steer + step))
+        steer = np.clip(steer, -self.vehicle.max_steer, self.vehicle.max_steer)
+        brake = min(
+            -self.vehicle.min_accel, max(0.0, state[3] - self.vehicle.min_speed) / dt
+        )
+        if safety is not None:
+            lateral = state[3] ** 2 * np.tan(steer) / self.model.config.wheelbase
+            brake = min(brake, np.sqrt(max(0.0, safety.accel_budget**2 - lateral**2)))
+        return np.array([-brake, steer])
+
+    def _problem(self, state, actual_steer, safety):
         guess = np.vstack((self.previous_solution[1:], self.previous_solution[-1]))
         constraints = [
             {
@@ -150,6 +174,12 @@ class NonlinearMPC:
             constraints.append(
                 {"type": "ineq", "fun": rate_slack, "jac": lambda flat: rate_jac}
             )
+        extra = None
+        if safety is not None:
+            extra = SafetyConstraints(self.model, state, safety, self.config.horizon)
+            constraints.append(
+                {"type": "ineq", "fun": extra.slack, "jac": extra.jacobian}
+            )
         bounds = []
         for _ in range(self.config.horizon):
             bounds.extend(
@@ -158,28 +188,127 @@ class NonlinearMPC:
                     (-self.vehicle.max_steer, self.vehicle.max_steer),
                 ]
             )
-        result = minimize(
-            self._cost_and_gradient,
-            guess.ravel(),
-            jac=True,
-            args=(state, references),
-            method="SLSQP",
-            bounds=bounds,
-            constraints=constraints,
-            options={
-                "maxiter": self.config.max_iterations,
-                "ftol": 1e-3,
-                "disp": False,
-            },
-        )
-        solution_is_valid = bool(result.success and np.all(np.isfinite(result.x)))
-        self.last_success = solution_is_valid
-        self.last_fallback_used = not solution_is_valid
-        if solution_is_valid:
-            self.previous_solution = result.x.reshape(self.config.horizon, 2)
-        else:
-            fallback = self._safe_fallback_control(actual_steer)
-            self.previous_solution = np.repeat(
-                fallback[None, :], self.config.horizon, axis=0
+        return guess, bounds, constraints, extra
+
+    @staticmethod
+    def _min_slack(flat, bounds, constraints):
+        # A success flag by itself does not establish primal feasibility.
+        lo, hi = np.asarray(bounds).T
+        residuals = [flat - lo, hi - flat]
+        residuals.extend(c["fun"](flat) for c in constraints)
+        return float(np.min(np.concatenate(residuals)))
+
+    def control(
+        self,
+        state: np.ndarray,
+        references: np.ndarray,
+        actual_steer: float | None = None,
+        *,
+        safety: SafetyEnvelope | None = None,
+    ) -> np.ndarray:
+        """Return one command and record acceptance, fallback and timing.
+
+        deadline_s gates acceptance of a solution and interrupts SLSQP at
+        Python call boundaries. A blocking native step can still return late.
+        """
+        start = perf_counter()
+        deadline = None if self.deadline_s is None else start + self.deadline_s
+        self.last_min_slack = None
+
+        def check_time(*_):
+            if deadline is not None and perf_counter() >= deadline:
+                raise _DeadlineExpired
+
+        def objective(*args):
+            check_time()
+            return self._cost_and_gradient(*args)
+
+        if len(references) < self.config.horizon:
+            references = np.vstack(
+                (
+                    references,
+                    np.repeat(
+                        references[-1][None, :],
+                        self.config.horizon - len(references),
+                        axis=0,
+                    ),
+                )
             )
+        else:
+            references = references[: self.config.horizon]
+        guess, bounds, constraints, extra = self._problem(state, actual_steer, safety)
+        try:
+            check_time()
+            if safety is not None and not extra.first_step_possible():
+                raise _InfeasibleFirstStep
+            result = minimize(
+                objective if deadline is not None else self._cost_and_gradient,
+                guess.ravel(),
+                jac=True,
+                args=(state, references),
+                method="SLSQP",
+                bounds=bounds,
+                constraints=constraints,
+                callback=check_time if deadline is not None else None,
+                options={
+                    "maxiter": self.config.max_iterations,
+                    "ftol": 1e-6 if safety is not None else 1e-3,
+                    "disp": False,
+                },
+            )
+            check_time()
+            status = "success" if result.success else "solver_failure"
+            if result.success:
+                if np.shape(result.x) != (guess.size,) or not np.all(
+                    np.isfinite(result.x)
+                ):
+                    status = "invalid_solution"
+                elif safety is not None or deadline is not None:
+                    margin = self._min_slack(result.x, bounds, constraints)
+                    if np.isfinite(margin):
+                        self.last_min_slack = margin
+                    if not np.isfinite(margin) or margin < -1e-5:
+                        status = "constraint_violation"
+            check_time()
+        except _InfeasibleFirstStep:
+            status = "infeasible"
+        except _DeadlineExpired:
+            status = "deadline"
+
+        candidate = None
+        if status == "success":
+            candidate = result.x.reshape(self.config.horizon, 2).copy()
+        elif (
+            status == "solver_failure"
+            and safety is not None
+            and self.last_status == "success"
+        ):
+            # The shifted plan is useful only if it still satisfies the current
+            # state, lead forecast, friction, actuator and speed constraints.
+            margin = self._min_slack(guess.ravel(), bounds, constraints)
+            if np.isfinite(margin) and margin >= -1e-5:
+                self.last_min_slack = margin
+                candidate = guess
+        # Gate the candidate at the last clock read before accepting it.
+        end = perf_counter()
+        if deadline is not None and end >= deadline:
+            status = "deadline"
+            candidate = None
+            self.last_min_slack = None
+        self.last_reused_plan = status == "solver_failure" and candidate is not None
+        if candidate is None:
+            if safety is None and deadline is None:
+                fallback = self._safe_fallback_control(actual_steer)
+            else:
+                fallback = self._recovery_control(state, actual_steer, safety)
+            candidate = np.repeat(fallback[None, :], self.config.horizon, axis=0)
+            end = perf_counter()
+        self.previous_solution = candidate
+        self.last_status = status
+        self.last_success = status == "success"
+        self.last_fallback_used = not self.last_success
+        self.last_elapsed_s = end - start
+        self.last_deadline_missed = (
+            self.deadline_s is not None and self.last_elapsed_s >= self.deadline_s
+        )
         return self.previous_solution[0].copy()

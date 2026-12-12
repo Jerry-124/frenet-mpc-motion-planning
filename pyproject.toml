@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "frenet-mpc-motion-planning"
-version = "1.1.1"
+version = "1.1.2"
 description = "Frenet-frame motion planning and trajectory tracking with nonlinear MPC"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -35,6 +35,8 @@ py-modules = [
   "fallback_demo",
   "main",
   "planner_demo",
+  "profile_nmpc",
+  "safety_benchmark",
   "replanning_demo",
   "robustness_benchmark",
   "sensitivity_benchmark",
